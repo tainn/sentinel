@@ -1,5 +1,6 @@
 alias u := upgrade
 alias f := fix
+alias c := check
 alias c0 := container-prune
 alias cu := container-up
 alias ctu := container-tag-up
@@ -16,8 +17,15 @@ upgrade:
 # cargo sort && lint && fmt
 fix:
     cargo sort
-    cargo clippy --fix --allow-dirty --allow-staged
+    cargo clippy --fix --allow-dirty --allow-staged --all-targets --all-features
     cargo fmt
+
+# cargo sort && lint && fmt && test
+check:
+    cargo sort --check
+    CARGO_BUILD_WARNINGS=deny cargo clippy --all-targets --all-features
+    cargo fmt --check
+    cargo test --all-features
 
 # container prune
 container-prune:

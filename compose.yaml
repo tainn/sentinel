@@ -11,6 +11,8 @@ services:
       - "sentinel"
     env_file:
       - ".env"
+    environment:
+      - "VERSION"
     volumes:
       - "/var/data/sentinel:/data"
 

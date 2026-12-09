@@ -14,3 +14,19 @@ tokio = { version = "1.53.1", features = ["full"] }
 [profile.release]
 codegen-units = 1
 lto = "fat"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+expect_used = "warn"
+indexing_slicing = "warn"
+panic = "warn"
+redundant_clone = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"

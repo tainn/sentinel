@@ -1,7 +1,10 @@
-use anyhow::{Context, Result, anyhow};
+mod delivery;
+mod discord;
+mod matrix;
+
+use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Client, Url};
 use scraper::{ElementRef, Html, Selector};
-use serde::Serialize;
 use std::env;
 use std::str::FromStr;
 use std::time::Duration;
@@ -14,61 +17,8 @@ const USER_AGENT: &str = concat!(
     env!("CARGO_PKG_NAME"),
     "/",
     env!("CARGO_PKG_VERSION"),
-    " (BZFlag forums Discord notifier)"
+    " (BZFlag forums notifier)"
 );
-
-#[derive(Serialize, Default, Debug)]
-pub struct WebhookPayload<'a> {
-    pub username: Option<&'a str>,
-    pub avatar_url: Option<&'a str>,
-    pub content: Option<&'a str>,
-    pub tts: Option<bool>,
-    pub embeds: Vec<Embed<'a>>,
-}
-
-#[derive(Serialize, Default, Debug)]
-pub struct Embed<'a> {
-    pub author: Option<EmbedAuthor<'a>>,
-    pub color: Option<u32>,
-    pub title: Option<&'a str>,
-    pub url: Option<&'a str>,
-    pub description: Option<&'a str>,
-    pub fields: Vec<EmbedField<'a>>,
-    pub thumbnail: Option<EmbedThumbnail<'a>>,
-    pub image: Option<EmbedImage<'a>>,
-    pub footer: Option<EmbedFooter<'a>>,
-    pub timestamp: Option<&'a str>,
-}
-
-#[derive(Serialize, Default, Debug)]
-pub struct EmbedAuthor<'a> {
-    pub name: Option<&'a str>,
-    pub url: Option<&'a str>,
-    pub icon_url: Option<&'a str>,
-}
-
-#[derive(Serialize, Default, Debug)]
-pub struct EmbedField<'a> {
-    pub name: Option<&'a str>,
-    pub value: Option<&'a str>,
-    pub inline: Option<bool>,
-}
-
-#[derive(Serialize, Default, Debug)]
-pub struct EmbedThumbnail<'a> {
-    pub url: Option<&'a str>,
-}
-
-#[derive(Serialize, Default, Debug)]
-pub struct EmbedImage<'a> {
-    pub url: Option<&'a str>,
-}
-
-#[derive(Serialize, Default, Debug)]
-pub struct EmbedFooter<'a> {
-    pub text: Option<&'a str>,
-    pub icon_url: Option<&'a str>,
-}
 
 struct ScrapedData {
     author_name: String,
@@ -84,9 +34,8 @@ struct Config {
     persist_quantity: usize,
     monitor_interval: Duration,
     err_retry_interval: Duration,
-    webhook_username: String,
-    webhook_avatar: String,
-    webhook_channels: Vec<String>,
+    discord: Option<discord::Config>,
+    matrix: Option<matrix::Config>,
 }
 
 struct Selectors {
@@ -98,15 +47,20 @@ struct Selectors {
 
 impl Config {
     fn from_env() -> Result<Self> {
-        Ok(Self {
+        let config = Self {
             search_url: search_url()?,
             persist_quantity: env_parse("PERSIST_QUANTITY", 200),
             monitor_interval: env_duration("MONITOR_INTERVAL", Duration::from_secs(60)),
             err_retry_interval: env_duration("ERR_RETRY_INTERVAL", Duration::from_secs(3600)),
-            webhook_username: env_string("WEBHOOK_USERNAME", "sentinel"),
-            webhook_avatar: env_string("WEBHOOK_AVATAR", "https://i.imgur.com/FHLEi2t.png"),
-            webhook_channels: webhook_channels()?,
-        })
+            discord: discord::Config::from_env()?,
+            matrix: matrix::Config::from_env()?,
+        };
+
+        if config.discord.is_none() && config.matrix.is_none() {
+            bail!("no notification targets, set WEBHOOK_CHANNELS and/or MATRIX_ROOMS");
+        }
+
+        Ok(config)
     }
 }
 
@@ -128,6 +82,10 @@ async fn main() -> Result<()> {
     let config = Config::from_env()?;
     let client = build_client()?;
     let selectors = Selectors::new()?;
+
+    if let Some(matrix) = &config.matrix {
+        matrix::join_rooms(&client, matrix).await;
+    }
 
     loop {
         let delay = match run_monitor(&client, &selectors, &config).await {
@@ -233,13 +191,40 @@ async fn notify_new_topics(
             continue;
         }
 
-        discord_webhook(client, config, &topic).await?;
+        notify_topic(client, config, &topic).await?;
 
         let last_post_id = topic.last_post_id;
-        println!("new post collected and webhook sent: {last_post_id}");
+        println!("new post collected and notified: {last_post_id}");
 
         remember_post(&mut persisted, last_post_id, config.persist_quantity);
         save_persisted(&persisted).await?;
+    }
+
+    Ok(())
+}
+
+async fn notify_topic(client: &Client, config: &Config, topic: &ScrapedData) -> Result<()> {
+    let mut outcomes = Vec::new();
+
+    if let Some(discord) = &config.discord {
+        outcomes.extend(discord::notify(client, discord, topic).await);
+    }
+
+    if let Some(matrix) = &config.matrix {
+        outcomes.extend(matrix::notify(client, matrix, topic).await);
+    }
+
+    let mut delivered = false;
+
+    for outcome in outcomes {
+        match outcome {
+            Ok(()) => delivered = true,
+            Err(e) => eprintln!("warning: {e:#}"),
+        }
+    }
+
+    if !delivered {
+        bail!("failed to notify any target of {}", topic.last_post_id);
     }
 
     Ok(())
@@ -272,45 +257,6 @@ async fn save_persisted(persisted: &[String]) -> Result<()> {
         .with_context(|| format!("failed to write {PERSISTENCE_PATH}"))
 }
 
-async fn discord_webhook(client: &Client, config: &Config, topic: &ScrapedData) -> Result<()> {
-    let description = describe(topic);
-    let payload = build_payload(config, &description);
-
-    for hook in &config.webhook_channels {
-        client.post(hook).json(&payload).send().await?;
-    }
-
-    Ok(())
-}
-
-fn describe(topic: &ScrapedData) -> String {
-    let ScrapedData {
-        author_name,
-        author_url,
-        last_post_url,
-        thread_name,
-        thread_url,
-        ..
-    } = topic;
-
-    format!(
-        "new [**post**]({last_post_url}) by [{author_name}]({author_url}) in [{thread_name}]({thread_url})"
-    )
-}
-
-fn build_payload<'a>(config: &'a Config, description: &'a str) -> WebhookPayload<'a> {
-    WebhookPayload {
-        username: Some(&config.webhook_username),
-        avatar_url: Some(&config.webhook_avatar),
-        embeds: vec![Embed {
-            description: Some(description),
-            color: Some(0),
-            ..Default::default()
-        }],
-        ..Default::default()
-    }
-}
-
 fn build_client() -> Result<Client> {
     Client::builder()
         .timeout(REQUEST_TIMEOUT)
@@ -332,10 +278,12 @@ fn search_url() -> Result<Url> {
         .with_context(|| format!("invalid DOMAIN: {domain}"))
 }
 
-fn webhook_channels() -> Result<Vec<String>> {
-    let channels = env_var("WEBHOOK_CHANNELS").context("missing WEBHOOK_CHANNELS")?;
+fn env_json_list(key: &str) -> Result<Vec<String>> {
+    let Some(value) = env_var(key) else {
+        return Ok(Vec::new());
+    };
 
-    serde_json::from_str(&channels).context("WEBHOOK_CHANNELS must be a JSON array of strings")
+    serde_json::from_str(&value).with_context(|| format!("{key} must be a JSON array of strings"))
 }
 
 fn env_var(key: &str) -> Option<String> {
